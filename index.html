@@ -2671,7 +2671,7 @@ function fbpDates(text, todayISO) {
   }
 
   // 24th Dec · 24 December · 24/25 Dec · 24, 25 & 26 Dec · 24-26 Dec · 24th of December 2026
-  const reDL = new RegExp('\\b((?:\\d{1,2}(?:st|nd|rd|th)?\\s*(?:,|&|/|\\band\\b|\\bor\\b|-|–|\\bto\\b)\\s*)*\\d{1,2}(?:st|nd|rd|th)?)\\s*(?:of\\s+)?(' + FBP_MONTH_RE + ')\\b\\.?(?:\\s*,?\\s*(20\\d\\d)\\b)?', 'gi');
+  const reDL = new RegExp('\\b((?:\\d{1,2}(?:st|nd|rd|th)\\s+|\\d{1,2}(?:st|nd|rd|th)?\\s*(?:,|&|/|\\band\\b|\\bor\\b|-|–|\\bto\\b)\\s*)*\\d{1,2}(?:st|nd|rd|th)?)\\s*(?:of\\s+)?(' + FBP_MONTH_RE + ')\\b\\.?(?:\\s*,?\\s*(20\\d\\d)\\b)?', 'gi');
   while ((m = reDL.exec(text))) {
     if (!take(m.index, m.index + m[0].length)) continue;
     const mo = FBP_MONTHS[m[2].toLowerCase().slice(0, 3)];
@@ -2921,7 +2921,7 @@ function parseFbPost(raw, todayISO) {
       const g = [d[i]];
       seenIso.add(d[i].iso);
       let j = i + 1;
-      while (j < d.length && d[i].kind !== 'alt' && d[j].pos === d[i].pos && d[j].iso === fbpShift(g[g.length - 1].iso, 1)) { g.push(d[j]); seenIso.add(d[j].iso); j++; }
+      while (j < d.length && (d[i].kind !== 'alt' || (sameTypeOnly && !/\bor\b/i.test(o.text))) && d[j].pos === d[i].pos && d[j].iso === fbpShift(g[g.length - 1].iso, 1)) { g.push(d[j]); seenIso.add(d[j].iso); j++; }
       if (g.length > 1 && !(sameTypeOnly || d[i].kind === 'range')) g.forEach(x => groups.push([x]));
       else groups.push(g);
       i = j - 1;
@@ -2936,11 +2936,23 @@ function parseFbPost(raw, todayISO) {
       const wantEp = (flight === 'EPs' && isSwap && !isMove) ? (rightInfo.wantsEpDays || 0) : 0;
       if (!duration && epNum) { duration = (+epNum[1] % 2 === 0) ? 1 : 2; inferred = 'ep'; }
       else if (!duration && wantEp) { duration = wantEp; inferred = 'epwant'; }
+      else if (!duration && flight === 'SBY' && g.length >= 1 && g.length !== 1) { duration = 3; inferred = 'sbyblock'; }
       else if (!duration && g.length > 1) { duration = g.length; inferred = 'block'; }
       else if (!duration && flight === 'QF2') { duration = 4; inferred = 'qf2'; }
       else if (!duration && flight === 'QF10') { duration = 6; inferred = 'qf10'; }
       else if (!duration && flight === 'SBY') { duration = 3; inferred = 'sby'; }
 
+      // "move a day earlier 5/6/7" — the target dates come after the move wording, in the same month as the trip
+      let moveTarget = null;
+      if (isMove && g.length) {
+        const mv = FBP_MOVE_TEST.exec(o.text);
+        const tail = mv ? o.text.slice(mv.index + mv[0].length) : '';
+        const sl = /(^|[^\d\/])(\d{1,2})(?:\/\d{1,2}){0,3}(?![\d\/]|\s*(?:st|nd|rd|th)\b)/.exec(tail);
+        if (sl && +sl[2] >= 1 && +sl[2] <= 31 && !fbpDates(tail, todayISO).length) {
+          const base = g[0].iso, y = +base.slice(0, 4), mo = +base.slice(5, 7) - 1;
+          if (fbpValid(y, mo, +sl[2])) moveTarget = { iso: fbpIso(y, mo, +sl[2]), raw: sl[0].trim() };
+        }
+      }
       const t = {
         type: (isSwap || isMove) ? 'Swap' : 'Drop',
         flight: flight,
@@ -2948,7 +2960,7 @@ function parseFbPost(raw, todayISO) {
         duration: duration,
         pax: fbpPax(o.text),
         wants: isMove ? flight : (isSwap ? (rightInfo.wants || '') : ''),
-        wantsDates: (isSwap && !isMove) ? (rightInfo.wantsDates || []) : [],
+        wantsDates: (isSwap && !isMove) ? (rightInfo.wantsDates || []) : (moveTarget ? [moveTarget.iso] : []),
         wantsAfter: (isSwap && !isMove) ? (rightInfo.wantsAfter || '') : '',
         wantsBefore: (isSwap && !isMove) ? (rightInfo.wantsBefore || '') : '',
         alsoDrop: isMove ? false : alsoDrop,
@@ -2960,6 +2972,7 @@ function parseFbPost(raw, todayISO) {
       else if (t.date < todayISO) t.warnings.push('That trip date (' + t.date + ') is in the past.');
       if (inferred === 'block') t.warnings.push('I counted ' + duration + ' days from the dates you listed (' + g.map(x => x.iso.slice(8) + '/' + x.iso.slice(5, 7)).join(', ') + ') — check that\'s the right length.');
       else if (inferred === 'epwant') t.warnings.push('EPs can only be swapped like for like, so I used the length of the EP you want (' + duration + ' day' + (duration > 1 ? 's' : '') + ') — change it if yours differs.');
+      else if (inferred === 'sbyblock') t.warnings.push('Standby is a 3 day block, so I used 3 days starting on the earliest date you listed (' + g[0].iso.slice(8) + '/' + g[0].iso.slice(5, 7) + ').');
       else if (inferred === 'ep') t.warnings.push('I filled in ' + duration + ' day' + (duration > 1 ? 's' : '') + ' from the EP number (' + epNum[0].toUpperCase().replace(/\s|-/g, '') + ': first digit ' + (duration === 1 ? 'even = 1 day' : 'odd = 2 days') + ') — change it if yours differs.');
       else if (inferred === 'qf2') t.warnings.push('Your post didn\'t give the number of days, so I filled in 4 because QF2 is normally 4 — change it if yours differs.');
       else if (inferred === 'qf10') t.warnings.push('Your post didn\'t give the number of days, so I filled in 6 for QF10 — change it to 5 if yours is a 5 day.');
@@ -2970,7 +2983,8 @@ function parseFbPost(raw, todayISO) {
         if (sh.length) t.warnings.push('Some dates were written in shorthand, so I had to guess — I read them as ' + [...new Set(sh)].map(x => x.slice(8) + '/' + x.slice(5, 7)).join(', ') + '. If that\'s not what they meant, change the dates in the calendar below.');
       }
       if (wantEp && t.duration && +t.duration !== wantEp) t.warnings.push('EPs can only be swapped like for like, but your EP looks like ' + t.duration + ' day' + (+t.duration > 1 ? 's' : '') + ' and the one you want looks like ' + wantEp + ' — check both lengths.');
-      if (isMove) t.warnings.push('I can\'t turn "a day or two" into exact dates, so I\'ve put your wording in Notes. If you know which dates you\'d accept, tick them in the "Preferred date(s)" calendar.');
+      if (isMove && moveTarget) t.warnings.push('I read "' + moveTarget.raw + '" as the new dates in the same month — I ticked ' + moveTarget.iso.slice(8) + '/' + moveTarget.iso.slice(5, 7) + ' as your preferred date' + (sameTypeOnly ? ' (' + flight + ' is a block, so that\'s the day it starts)' : '') + '. Change it in the calendar if that\'s wrong.');
+      else if (isMove) t.warnings.push('I can\'t turn that "move earlier/later" wording into exact dates, so I\'ve put your wording in Notes. If you know which dates you\'d accept, tick them in the "Preferred date(s)" calendar.');
       if (new Set(f.map(x => x.flight)).size > 1 && offers.length === 1) t.warnings.push('Your post mentions more than one flight on the offer side — I used ' + t.flight + '. Check it\'s the right one.');
       if (sameTypeOnly && t.wants && t.wants !== t.flight) { t.warnings.push(t.flight + ' can only be swapped for another ' + t.flight + ' — I changed the wanted flight to ' + t.flight + '.'); t.wants = t.flight; }
       if (isSwap && !isMove && !t.wants) t.warnings.push('Couldn\'t see which flight you want in return — please choose it.');
