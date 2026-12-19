@@ -313,7 +313,7 @@
       <div class="form-group">
         <label>Trip duration (days) <span style="color:var(--red)">*</span></label>
         <input type="text" inputmode="numeric" pattern="[0-9]*" id="f-duration" placeholder="e.g. 4" style="width:100%;">
-        <span class="hint">Enter number of days e.g. 4 for QF2, 5 or 6 for QF10</span>
+        <span class="hint" id="f-duration-hint">Enter number of days e.g. 4 for QF2, 5 or 6 for QF10</span>
       </div>
       <div class="form-group">
         <label>Pax trip?</label>
@@ -764,7 +764,36 @@ function handleFlightChange(val) {
     document.getElementById('f-wants-other').style.display = 'none';
     showToast(val + ' is swap-only — can only swap with another ' + val);
   }
+  autoDuration(val);
 }
+
+// ── DURATION DEFAULTS ─────────────────────────────────────────────────────
+// Picking a flight fills in its usual length, which stays fully editable.
+// QF10 defaults to 6 for now (it can also be 5). Anything the crew member
+// has typed themselves is never overwritten.
+const FLIGHT_DEFAULT_DAYS = { QF2: 4, QF10: 6, SBY: 3 };
+const DURATION_HINT = 'Enter number of days e.g. 4 for QF2, 5 or 6 for QF10';
+function autoDuration(flight) {
+  const el = document.getElementById('f-duration'), hint = document.getElementById('f-duration-hint');
+  if (!el) return;
+  if (el.value.trim() && el.dataset.auto !== '1') return;   // they typed it — leave it
+  const def = FLIGHT_DEFAULT_DAYS[flight];
+  if (def) {
+    el.value = String(def); el.dataset.auto = '1';
+    if (hint) hint.textContent = 'Filled in for ' + flight + ' — change it if yours differs';
+  } else {
+    if (el.dataset.auto === '1') el.value = '';
+    el.dataset.auto = '';
+    if (hint) hint.textContent = DURATION_HINT;
+  }
+}
+function clearAutoDuration() {
+  const el = document.getElementById('f-duration'), hint = document.getElementById('f-duration-hint');
+  if (el) el.dataset.auto = '';
+  if (hint) hint.textContent = DURATION_HINT;
+}
+document.getElementById('f-duration').addEventListener('input', clearAutoDuration);
+
 
 function handleWantsChange(val) {
   const other = document.getElementById('f-wants-other');
@@ -1913,6 +1942,7 @@ function resetForm() {
   document.getElementById('f-flight-other').style.display = 'none';
   document.getElementById('f-date').value = '';
   document.getElementById('f-duration').value = '';
+  clearAutoDuration();
   document.getElementById('f-pax').value = '';
   document.getElementById('f-wants').value = '';
   document.getElementById('f-wants-other').value = '';
@@ -2858,6 +2888,8 @@ function parseFbPost(raw, todayISO) {
       let duration = explicitDur, inferred = '';
       if (!duration && g.length > 1) { duration = g.length; inferred = 'block'; }
       else if (!duration && flight === 'QF2') { duration = 4; inferred = 'qf2'; }
+      else if (!duration && flight === 'QF10') { duration = 6; inferred = 'qf10'; }
+      else if (!duration && flight === 'SBY') { duration = 3; inferred = 'sby'; }
 
       const t = {
         type: (isSwap || isMove) ? 'Swap' : 'Drop',
@@ -2878,6 +2910,8 @@ function parseFbPost(raw, todayISO) {
       else if (t.date < todayISO) t.warnings.push('That trip date (' + t.date + ') is in the past.');
       if (inferred === 'block') t.warnings.push('I counted ' + duration + ' days from the dates you listed (' + g.map(x => x.iso.slice(8) + '/' + x.iso.slice(5, 7)).join(', ') + ') — check that\'s the right length.');
       else if (inferred === 'qf2') t.warnings.push('Your post didn\'t give the number of days, so I filled in 4 because QF2 is normally 4 — change it if yours differs.');
+      else if (inferred === 'qf10') t.warnings.push('Your post didn\'t give the number of days, so I filled in 6 for QF10 — change it to 5 if yours is a 5 day.');
+      else if (inferred === 'sby') t.warnings.push('Your post didn\'t give the number of days, so I filled in 3 for standby — change it if yours differs.');
       else if (!t.duration) t.warnings.push('Couldn\'t find the number of days for your trip — please enter it (e.g. 4 for QF2, 5 or 6 for QF10).' + (rightInfo.wantsDurationNote ? ' (I did see "' + rightInfo.wantsDurationNote + '" later in the post — check whether that\'s your trip\'s length.)' : ''));
       if (isMove) t.warnings.push('I can\'t turn "a day or two" into exact dates, so I\'ve put your wording in Notes. If you know which dates you\'d accept, tick them in the "Preferred date(s)" calendar.');
       if (new Set(f.map(x => x.flight)).size > 1 && offers.length === 1) t.warnings.push('Your post mentions more than one flight on the offer side — I used ' + t.flight + '. Check it\'s the right one.');
@@ -2985,7 +3019,10 @@ function fillPastedTrip(t) {
   document.getElementById('f-flight').value = t.flight || '';
   if (t.flight) handleFlightChange(t.flight);
   document.getElementById('f-date').value = t.date || '';
-  document.getElementById('f-duration').value = t.duration ? String(t.duration) : '';
+  if (t.duration) {
+    document.getElementById('f-duration').value = String(t.duration);
+    if (FLIGHT_DEFAULT_DAYS[t.flight] !== t.duration) clearAutoDuration();
+  }
   document.getElementById('f-pax').value = t.pax || '';
 
   if (isSwap) {
