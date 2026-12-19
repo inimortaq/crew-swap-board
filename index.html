@@ -2722,6 +2722,16 @@ function fbpDates(text, todayISO) {
     days.forEach(d => { const y = fbpYear(mo, d, todayISO); if (fbpValid(y, mo, d)) out.push({ iso: fbpIso(y, mo, d), pos: start, kind: 'alt', shorthand: true }); });
   }
 
+  // "20 or 21/2" · "20, 21 & 22/2" — several days sharing the month written after the last one
+  const reBL = /(^|[^\d\/])(\d{1,2}(?:\s*(?:,|&|\bor\b|\band\b)\s*\d{1,2})+)\s*\/\s*(\d{1,2})(?![\d\/])/gi;
+  while ((m = reBL.exec(text))) {
+    const days = (m[2].match(/\d{1,2}/g) || []).map(Number), mo = +m[3] - 1;
+    if (mo < 0 || mo > 11 || days.some(d => d < 1 || d > 31)) continue;
+    const start = m.index + m[1].length;
+    if (!take(start, m.index + m[0].length)) continue;
+    days.forEach(d => { const y = fbpYear(mo, d, todayISO); if (fbpValid(y, mo, d)) out.push({ iso: fbpIso(y, mo, d), pos: start, kind: 'alt', shorthand: true }); });
+  }
+
   // 24/12 · 5/1/27  (UK order: day first)
   const reN = /(^|[^\d\/])(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?![\d\/])/g;
   while ((m = reN.exec(text))) {
@@ -2752,7 +2762,7 @@ function fbpFlights(text) {
   {
     const notUnit = '(?!\\s+(?:day|days|diem|cent|hour|week|night|person|trip|pax)\\b)';
     const r1 = new RegExp('\\b(?:my|for(?:\\s+an?)?|swap(?:ping)?|drop(?:ping)?|have)\\s+(per)\\b' + notUnit, 'gi');
-    const r2 = new RegExp('\\b(per)\\b(?=\\s*\\d{1,2}(?:st|nd|rd|th)?\\b(?!\\s*-?\\s*days?\\b))', 'gi');
+    const r2 = new RegExp('\\b(per)\\b(?=\\s*(?:(?:on|the)\\s+)?\\d{1,2}(?:st|nd|rd|th)?\\b(?!\\s*-?\\s*days?\\b))', 'gi');
     let pm;
     while ((pm = r1.exec(text))) hits.push({ flight: 'QF10', pos: pm.index + pm[0].toLowerCase().lastIndexOf('per') });
     while ((pm = r2.exec(text))) hits.push({ flight: 'QF10', pos: pm.index });
