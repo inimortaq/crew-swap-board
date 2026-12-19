@@ -598,8 +598,10 @@ function handleRequest(e) {
       var data = sheet.getDataRange().getValues();
       var headers = data[0];
       var ridCol = headers.indexOf('RowID');
+      var conCol = headers.indexOf('Contact');
       for (var i=1;i<data.length;i++) {
-        if (data[i][ridCol] == body.rowId) {
+        // match on RowID, or — for rows an older script version wrote with the ID in the Contact column — on Contact
+        if (data[i][ridCol] == body.rowId || (!String(data[i][ridCol]) && conCol >= 0 && String(data[i][conCol]) === String(body.rowId))) {
           if (body.sheet === 'Pickups') {
             sheet.getRange(i+1,1,1,8).setValues([[data[i][0], body.Name, body.Flight, body.Duration, String(body.Dates||''), body.Notes, body.Contact||'', body.rowId]]);
           } else {
@@ -615,16 +617,18 @@ function handleRequest(e) {
       var data = sheet.getDataRange().getValues();
       var headers = data[0];
       var ridCol = headers.indexOf('RowID');
+      var conCol = headers.indexOf('Contact');
       var deleted = false;
       for (var i=1;i<data.length;i++) {
-        if (String(data[i][ridCol]) === String(body.rowId)) { sheet.deleteRow(i+1); deleted = true; break; }
+        // match on RowID, or — for rows an older script version wrote with the ID in the Contact column — on Contact
+        if (String(data[i][ridCol]) === String(body.rowId) || (!String(data[i][ridCol]) && conCol >= 0 && String(data[i][conCol]) === String(body.rowId))) { sheet.deleteRow(i+1); deleted = true; break; }
       }
       // Fallback: if rowId is a row number and RowID column had no match, delete by row number
       if (!deleted && !isNaN(body.rowId)) {
         var rowNum = parseInt(body.rowId);
         if (rowNum >= 2 && rowNum <= sheet.getLastRow()) { sheet.deleteRow(rowNum); }
       }
-      out.setContent(JSON.stringify({status:'ok'}));
+      out.setContent(JSON.stringify(deleted ? {status:'ok'} : {status:'error',message:'No row found with that ID'}));
     }
   } catch(err) {
     out.setContent(JSON.stringify({status:'error',message:err.toString()}));
@@ -1978,11 +1982,21 @@ function resetForm() {
 async function deleteTrip(rowId, sheet) {
   if (!confirm('Are you sure you want to delete this listing?')) return;
   console.log('[delete] rowId:', rowId, 'sheet:', sheet);
+  let reply = null;
   try {
-    await fetch(SCRIPT_URL, { method: 'POST', body: JSON.stringify({ action: 'delete', rowId, sheet }) });
-    showToast('Listing deleted');
-    await loadData();
-  } catch(e) { showToast('Error deleting — try again'); }
+    const res = await fetch(SCRIPT_URL, { method: 'POST', body: JSON.stringify({ action: 'delete', rowId, sheet }) });
+    try { reply = await res.json(); } catch (e) { reply = null; }
+  } catch (e) { showToast('Error deleting — check your connection and try again'); return; }
+  console.log('[delete] reply:', JSON.stringify(reply));
+  if (reply && reply.status === 'error') { showToast('The sheet reported an error: ' + (reply.message || 'unknown')); return; }
+  await loadData();
+  // Check it really went — the sheet is the source of truth
+  const list = sheet === 'Pickups' ? allPickups : allTrips;
+  const stillThere = (list || []).some(x => String(x.RowID || x._row) === String(rowId));
+  if (stillThere) {
+    console.warn('[delete] row still present after delete:', rowId, sheet);
+    showToast('That listing is still in the sheet — delete didn\'t work. Try again, or remove the row in the Google Sheet.');
+  } else showToast('Listing deleted');
 }
 
 // ── SUBMIT ────────────────────────────────────────────────────────────────
