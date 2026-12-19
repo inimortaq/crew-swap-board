@@ -2752,7 +2752,7 @@ function fbpFlights(text) {
   {
     const notUnit = '(?!\\s+(?:day|days|diem|cent|hour|week|night|person|trip|pax)\\b)';
     const r1 = new RegExp('\\b(?:my|for(?:\\s+an?)?|swap(?:ping)?|drop(?:ping)?|have)\\s+(per)\\b' + notUnit, 'gi');
-    const r2 = new RegExp('\\b(per)\\b(?=\\s*\\d{1,2}\\b(?!\\s*-?\\s*days?\\b))', 'gi');
+    const r2 = new RegExp('\\b(per)\\b(?=\\s*\\d{1,2}(?:st|nd|rd|th)?\\b(?!\\s*-?\\s*days?\\b))', 'gi');
     let pm;
     while ((pm = r1.exec(text))) hits.push({ flight: 'QF10', pos: pm.index + pm[0].toLowerCase().lastIndexOf('per') });
     while ((pm = r2.exec(text))) hits.push({ flight: 'QF10', pos: pm.index });
@@ -2822,6 +2822,7 @@ function fbpParseWants(right, todayISO, out) {
       out.monthOnly = true;
     }
   }
+  out.sameDay = /\bsame\s+(?:day|date)\b/i.test(right);
   const wd = fbpDuration(right);
   if (wd) out.wantsDurationNote = wd + ' day';
   { // EPs only swap like-for-like: the wanted EP's length from "2 day EP" or its number (EP344 → first digit odd = 2 days)
@@ -2974,7 +2975,7 @@ function parseFbPost(raw, todayISO) {
         duration: duration,
         pax: fbpPax(o.text),
         wants: isMove ? flight : (isSwap ? (rightInfo.wants || '') : ''),
-        wantsDates: (isSwap && !isMove) ? (rightInfo.wantsDates || []) : (moveTarget ? [moveTarget.iso] : []),
+        wantsDates: (isSwap && !isMove) ? ((rightInfo.wantsDates && rightInfo.wantsDates.length) ? rightInfo.wantsDates : ((rightInfo.sameDay && g.length && !rightInfo.wantsAfter && !rightInfo.wantsBefore) ? [g[0].iso] : [])) : (moveTarget ? [moveTarget.iso] : []),
         wantsAfter: (isSwap && !isMove) ? (rightInfo.wantsAfter || '') : '',
         wantsBefore: (isSwap && !isMove) ? (rightInfo.wantsBefore || '') : '',
         alsoDrop: isMove ? false : alsoDrop,
