@@ -207,6 +207,18 @@
     <button class="btn-scan" style="background:#F59E0B;" onclick="document.getElementById('contact-welcome').style.display='none';document.getElementById('contact-input-wrap').style.display='block';document.getElementById('f-contact').focus();">Add contact ›</button>
   </div>
 
+  <!-- Paste a Facebook post -->
+  <div class="card" id="fb-paste-card" style="border-color:#BFDBFE;">
+    <div class="card-title" style="margin-bottom:6px;">💬 Paste your Facebook post</div>
+    <div style="font-size:12px;color:var(--grey);margin-bottom:10px;line-height:1.5;">Already posted in the group? Copy your post, paste it here and we'll fill the form below for you. It's read on this device only — nothing is saved or sent until you tap Post, so always check the details first.</div>
+    <textarea id="fb-paste-text" rows="4" placeholder="e.g. Swap my QF2 24/12 (4 day) for a QF10 in January"></textarea>
+    <div style="display:flex;gap:8px;margin-top:8px;align-items:center;">
+      <button type="button" class="btn-scan" onclick="fbPasteImport()">Fill the form ›</button>
+      <button type="button" class="btn-cancel" style="width:auto;padding:9px 14px;margin-top:0;" onclick="fbPasteClear()">Clear</button>
+    </div>
+    <div id="fb-paste-result" style="display:none;margin-top:12px;"></div>
+  </div>
+
   <!-- Roster scan banner -->
   <div class="scan-banner">
     <div>
@@ -1991,11 +2003,14 @@ async function submitTrip() {
   showToast(editingTrip ? 'Listing updated!' : 'Trip posted!');
   btn.disabled = false;
   btn.textContent = editingTrip ? 'Save changes' : 'Post trip';
+  // If more trips are queued (roster scan / pasted post), resetForm() loads the next one — stay on the form
+  const moreQueued = !!(window._scanQueue && window._scanQueue.length && window._scanQueuePos < window._scanQueue.length);
   resetForm();
+  if (!moreQueued) fbPasteClear();
   // Short delay so the sheet has a moment to write before we re-fetch
   setTimeout(() => {
-    showPage('board', document.querySelectorAll('.nav-tab')[0]);
-    loadData();
+    if (!moreQueued) showPage('board', document.querySelectorAll('.nav-tab')[0]);
+    else loadData();
   }, 1500);
 }
 
@@ -2023,6 +2038,7 @@ async function submitPickup() {
   fetch(SCRIPT_URL, { method: 'POST', body: JSON.stringify(payload) }).catch(() => {});
   showToast(editingPickup ? 'Pickup updated!' : 'Pickup request posted!');
 
+  { const n = document.getElementById('fb-pickup-note'); if (n) n.remove(); }
   editingPickup = null;
   document.getElementById('p-name').value = '';
   document.getElementById('p-flight').value = '';
@@ -2537,6 +2553,7 @@ function renderScanResults(trips) {
 }
 
 function fillScanTrip(t, sharedNotes) {
+  if (t.paste) { fillPastedTrip(t); return; }
   document.getElementById('f-al-dates').value = (window._scannedAL || []).join(',');
   if (t.isSBY) {
     document.getElementById('f-flight').value = 'SBY';
@@ -2579,6 +2596,407 @@ function loadNextScanTrip() {
   banner.style.display = 'block';
   banner.textContent = `📋 Trip ${pos + 1} of ${queue.length} — fill in below and post, then trip ${pos + 2 <= queue.length ? pos + 2 : 'done'} will load automatically.`;
   if (pos + 1 >= queue.length) banner.textContent = `📋 Last trip (${queue.length} of ${queue.length}) — fill in below and post.`;
+}
+
+
+// ── PASTE-A-POST IMPORT (parser) ──────────────────────────────────────────
+// Reads a pasted Facebook trip-swap post and works out what it says. Runs fully
+// in the browser — nothing is sent anywhere. Deliberately conservative: anything
+// it can't find is left blank and reported in `warnings`, never guessed.
+const FBP_MONTHS = {jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,oct:9,nov:10,dec:11};
+const FBP_MONTH_RE = '(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)';
+
+function fbpIso(y, m, d) { return y + '-' + String(m + 1).padStart(2, '0') + '-' + String(d).padStart(2, '0'); }
+function fbpValid(y, m, d) {
+  const dt = new Date(Date.UTC(y, m, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m && dt.getUTCDate() === d;
+}
+function fbpTodayUTC(todayISO) { return Date.UTC(+todayISO.slice(0, 4), +todayISO.slice(5, 7) - 1, +todayISO.slice(8, 10)); }
+// Year-less date (e.g. 5/1): use this year unless that is already well in the past
+function fbpYear(m, d, todayISO) {
+  const ty = +todayISO.slice(0, 4);
+  return (fbpTodayUTC(todayISO) - Date.UTC(ty, m, d)) / 86400000 > 7 ? ty + 1 : ty;
+}
+// Month-only ("in January"): judge by the last day of the month
+function fbpYearMonth(m, todayISO) {
+  const ty = +todayISO.slice(0, 4);
+  return (fbpTodayUTC(todayISO) - Date.UTC(ty, m + 1, 0)) / 86400000 > 7 ? ty + 1 : ty;
+}
+function fbpShift(iso, days) {
+  const d = new Date(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10) + days));
+  return fbpIso(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+// Find every date in a piece of text. Returns [{iso, pos}] ordered by position.
+function fbpDates(text, todayISO) {
+  const out = [], used = [];
+  const take = (s, e) => { if (used.some(u => s < u[1] && e > u[0])) return false; used.push([s, e]); return true; };
+  let m;
+
+  // 2026-01-05
+  const reISO = /\b(20\d\d)-(\d{2})-(\d{2})\b/g;
+  while ((m = reISO.exec(text))) {
+    const y = +m[1], mo = +m[2] - 1, d = +m[3];
+    if (fbpValid(y, mo, d) && take(m.index, m.index + m[0].length)) out.push({ iso: fbpIso(y, mo, d), pos: m.index });
+  }
+
+  // 24th Dec · 24 December · 24/25 Dec · 24, 25 & 26 Dec · 24-26 Dec · 24th of December 2026
+  const reDL = new RegExp('\\b((?:\\d{1,2}(?:st|nd|rd|th)?\\s*(?:,|&|/|\\band\\b|\\bor\\b|-|–|\\bto\\b)\\s*)*\\d{1,2}(?:st|nd|rd|th)?)\\s*(?:of\\s+)?(' + FBP_MONTH_RE + ')\\b\\.?(?:\\s*,?\\s*(20\\d\\d)\\b)?', 'gi');
+  while ((m = reDL.exec(text))) {
+    if (!take(m.index, m.index + m[0].length)) continue;
+    const mo = FBP_MONTHS[m[2].toLowerCase().slice(0, 3)];
+    const nums = (m[1].match(/\d{1,2}/g) || []).map(Number);
+    const isRange = nums.length === 2 && /[-–]|\bto\b/i.test(m[1].replace(/\d{1,2}(?:st|nd|rd|th)?/g, '|')) && nums[1] > nums[0] && nums[1] - nums[0] <= 14;
+    const days = isRange ? Array.from({ length: nums[1] - nums[0] + 1 }, (_, i) => nums[0] + i) : nums;
+    days.forEach(d => {
+      const y = m[3] ? +m[3] : fbpYear(mo, d, todayISO);
+      if (d >= 1 && d <= 31 && fbpValid(y, mo, d)) out.push({ iso: fbpIso(y, mo, d), pos: m.index });
+    });
+  }
+
+  // Dec 24th · December 24 (capital M required for "May" so the verb is not read as a month)
+  const reMF = new RegExp('\\b(' + FBP_MONTH_RE + ')\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?!\\s*[:/]|\\s*-?\\s*(?:days?|d)\\b)(?:\\s*,?\\s*(20\\d\\d)\\b)?', 'gi');
+  while ((m = reMF.exec(text))) {
+    if (m[1].toLowerCase() === 'may' && m[1] !== 'May') continue;
+    const mo = FBP_MONTHS[m[1].toLowerCase().slice(0, 3)], d = +m[2];
+    const y = m[3] ? +m[3] : fbpYear(mo, d, todayISO);
+    if (d >= 1 && d <= 31 && fbpValid(y, mo, d) && take(m.index, m.index + m[0].length)) out.push({ iso: fbpIso(y, mo, d), pos: m.index });
+  }
+
+  // 24/12 · 5/1/27  (UK order: day first)
+  const reN = /(^|[^\d\/])(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?![\d\/])/g;
+  while ((m = reN.exec(text))) {
+    const d = +m[2], mo = +m[3] - 1;
+    if (mo < 0 || mo > 11 || d < 1 || d > 31) continue;
+    let y = m[4] ? +m[4] : fbpYear(mo, d, todayISO);
+    if (y < 100) y += 2000;
+    const start = m.index + m[1].length;
+    if (fbpValid(y, mo, d) && take(start, m.index + m[0].length)) out.push({ iso: fbpIso(y, mo, d), pos: start });
+  }
+
+  return out.sort((a, b) => a.pos - b.pos);
+}
+
+// Find flights mentioned, in order. SIL/PRL/Singapore/Perth are the roster codes for QF2/QF10.
+function fbpFlights(text) {
+  const defs = [
+    ['QF2', /\bqf\s?0?2(?!\d)|\b(?:sil|singapore)\b/gi],
+    ['QF10', /\bqf\s?10\b|\b(?:prl|perth)\b/gi],
+    ['SBY', /\bsby\b|\bstand\s?-?by\b/gi],
+    ['EPs', /\beps?\b|\bemergency\s+procedures?\b/gi],
+    ['Training', /\btraining\b/gi]
+  ];
+  const hits = [];
+  defs.forEach(([name, re]) => { let m; while ((m = re.exec(text))) hits.push({ flight: name, pos: m.index }); });
+  hits.sort((a, b) => a.pos - b.pos);
+  return hits.filter((h, i) => i === 0 || h.flight !== hits[i - 1].flight);
+}
+
+function fbpDuration(text) {
+  const m = /\b(\d{1,2})\s*-?\s*(?:days?|d)\b/i.exec(text);
+  return m ? +m[1] : '';
+}
+
+function fbpPax(text) {
+  if (/\bpax(?:ing)?\s*(?:out|outbound)\b/i.test(text)) return 'Paxing out';
+  if (/\bpax(?:ing)?\s*(?:home|back|return)\b/i.test(text)) return 'Paxing home';
+  return '';
+}
+
+// Words that split "what I have" from "what I want"
+const FBP_FLIGHT_START = '(?:qf|sby|stand|eps?\\b|sil\\b|prl\\b|training|singapore|perth)';
+const FBP_DELIM = new RegExp(
+  '⇄|' +
+  '\\b(?:swap|swop)(?:ping|ped)?\\s+(?:for|with|to|into|onto)\\b|' +
+  '\\bin\\s+(?:exchange|return)\\s+for\\b|\\bexchange\\s+for\\b|' +
+  '\\blooking\\s+for\\b|\\bwant(?:ing|ed|s)?\\b|\\bhoping\\s+for\\b|\\bpreferably\\b|\\bideally\\b|\\bwould\\s+(?:like|love)\\b|' +
+  '\\bfor\\s+(?:an?\\s+|any\\s+|either\\s+|the\\s+)?' + FBP_FLIGHT_START, 'i');
+
+const FBP_ANYONE_DROP = /\b(?:does\s+)?anyone\s+(?:(?:have|got|has|is|are)\s+)?(?:a\s+|any\s+)?(?:dropping|drop(?:s|ped)?|giving|offloading|willing\s+to\s+(?:drop|swap)|want(?:ing)?\s+to\s+(?:drop|swap|give))\b|\bany\s+drops?\b/i;
+const FBP_PICKUP = /\blooking\s+to\s+pick\s*up\b|\b(?:want|wanting|hoping|need|needing)\s+to\s+pick\s*up\b|\bwtb\b|\bpick\s*up\b|\blooking\s+for\b/i;
+const FBP_HAVE = /\bi\s+have\b|\bi'?ve\s+got\b|\bhave\s*:|\bmy\s+(?:qf|sby|trip|sil|prl|eps?\b)/i;
+const FBP_SELF_OFFER = /\b(?:drop(?:ping)?|swap(?:ping)?|swop(?:ping)?|giving\s+(?:away|up)|up\s+for\s+grabs|offload(?:ing)?|rid\s+of|releasing)\b/i;
+
+function fbpParseWants(right, todayISO, out) {
+  const flights = fbpFlights(right).map(h => h.flight);
+  const hasQF2 = flights.includes('QF2'), hasQF10 = flights.includes('QF10');
+  if (hasQF2 && hasQF10) out.wants = 'QF2 or QF10';
+  else if (flights.length) out.wants = flights[0];
+  else if (/\bany\s*(?:qf|trip|flight)?\b|\beither\b|\banything\b|\bwhatever\b/i.test(right)) out.wants = 'QF2 or QF10';
+
+  let dates = fbpDates(right, todayISO);
+  const excluded = new Set();
+  const kw = /\b(after|before)\s+/gi;
+  let m;
+  while ((m = kw.exec(right))) {
+    const end = m.index + m[0].length;
+    const d = dates.find(x => x.pos >= end && x.pos - end <= 8);
+    if (!d) continue;
+    excluded.add(d);
+    if (m[1].toLowerCase() === 'after') out.wantsAfter = d.iso; else out.wantsBefore = d.iso;
+  }
+  dates = dates.filter(d => !excluded.has(d));
+  out.wantsDates = [...new Set(dates.map(d => d.iso))];
+
+  if (!out.wantsDates.length && !out.wantsAfter && !out.wantsBefore) {
+    const mm = new RegExp('\\b(?:in|during|any\\s+(?:date\\s+)?in|anytime\\s+in)\\s+(' + FBP_MONTH_RE + ')\\b(?!\\s*\\d)', 'i').exec(right);
+    if (mm && !(mm[1].toLowerCase() === 'may' && mm[1] !== 'May')) {
+      const mo = FBP_MONTHS[mm[1].toLowerCase().slice(0, 3)], y = fbpYearMonth(mo, todayISO);
+      out.wantsAfter = fbpShift(fbpIso(y, mo, 1), -1);
+      const nxt = new Date(Date.UTC(y, mo + 1, 1));
+      out.wantsBefore = fbpIso(nxt.getUTCFullYear(), nxt.getUTCMonth(), 1);
+      out.monthOnly = true;
+    }
+  }
+  const wd = fbpDuration(right);
+  if (wd) out.wantsDurationNote = wd + ' day';
+}
+
+// Main entry. Returns { mode: 'trips' | 'pickup' | 'none', trips: [...], pickup: {...}, warnings: [...] }
+function parseFbPost(raw, todayISO) {
+  const text = String(raw || '')
+    .replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
+    .replace(/<->|<=>|↔️?|⇄|➡️?|→|->|=>|⬅️?|<-/g, ' ⇄ ')
+    .replace(/\r/g, '');
+  const res = { mode: 'none', trips: [], pickup: null, warnings: [] };
+  if (!text.trim()) return res;
+
+  // "anyone want to swap?" is a question to the group, not a "what I want" marker — blank it (same length) before splitting
+  const masked = text.replace(FBP_ANYONE_DROP, m => ' '.repeat(m.length));
+  const dm = FBP_DELIM.exec(masked);
+  const left = dm ? text.slice(0, dm.index) : text;
+  const right = dm ? text.slice(dm.index) : '';
+  const leftHasOffer = fbpFlights(left).length > 0 || fbpDates(left, todayISO).length > 0;
+
+  const noAnyone = text.replace(FBP_ANYONE_DROP, ' ');
+  const anyoneDrop = FBP_ANYONE_DROP.test(text);
+  const selfOffer = FBP_SELF_OFFER.test(noAnyone) || FBP_HAVE.test(text);
+
+  // ── Pickup request ──
+  const pickupish = anyoneDrop || FBP_PICKUP.test(text);
+  if (pickupish && !selfOffer && (anyoneDrop || !leftHasOffer || /\bpick\s*up\b|\bwtb\b/i.test(text))) {
+    const body = text;
+    const flights = fbpFlights(body).map(h => h.flight);
+    const dates = fbpDates(body, todayISO);
+    const p = { flight: '', duration: '', dates: [...new Set(dates.map(d => d.iso))] };
+    if (flights.includes('QF2') && flights.includes('QF10')) p.flight = 'Any';
+    else if (flights.includes('QF2')) p.flight = 'QF2';
+    else if (flights.includes('QF10')) p.flight = 'QF10';
+    else if (/\bany\b|\beither\b/i.test(body) && /\bqf\b|\btrip|\bflight/i.test(body)) p.flight = 'Any';
+    const dur = fbpDuration(body);
+    if (dur === 5 || dur === 6) p.duration = dur + ' day';
+    else if (dur) res.warnings.push(dur + ' day isn\'t one of the pickup duration options (5 or 6 day) — left as "No preference".');
+    if (flights.some(f => !['QF2', 'QF10'].includes(f))) res.warnings.push('Pickup requests only cover QF2 and QF10 — SBY / EPs / Training swaps go through "Post a Trip" instead.');
+    if (!p.flight) res.warnings.push('Couldn\'t see which flight you want (QF2 or QF10) — please choose it.');
+    if (/\b(?:in|during)\s+(?:january|february|march|april|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\b/i.test(body) && !p.dates.length)
+      res.warnings.push('Month-only dates can\'t be stored for pickups — tap the specific days in the calendar, or leave blank if flexible.');
+    p.dates.filter(d => d < todayISO).forEach(d => res.warnings.push(d + ' is in the past.'));
+    res.mode = 'pickup';
+    res.pickup = p;
+    return res;
+  }
+
+  // ── Drop / swap offering ──
+  if (!leftHasOffer) return res;
+
+  const segs = left.split(/\n+/).filter(s => fbpFlights(s).length);
+  let offers = [];
+  if (segs.length > 1) {
+    offers = segs.map(s => ({ text: s }));
+  } else {
+    const flights = fbpFlights(left), dates = fbpDates(left, todayISO);
+    if (flights.length > 1 && flights.length === dates.length) {
+      // "QF2 24/12 and QF10 5/1" — pair them up in order
+      offers = flights.map((f, i) => {
+        const from = f.pos, to = i + 1 < flights.length ? flights[i + 1].pos : left.length;
+        return { text: left.slice(from, to) };
+      });
+    } else offers = [{ text: left }];
+  }
+
+  const swapWord = /\b(?:swap|swop)/i.test(masked);
+  const rightInfo = {};
+  if (dm) fbpParseWants(right, todayISO, rightInfo);
+  const rightHasWants = !!(rightInfo.wants || (rightInfo.wantsDates && rightInfo.wantsDates.length) || rightInfo.wantsAfter || rightInfo.wantsBefore);
+  const isSwap = rightHasWants || swapWord;
+  const alsoDrop = isSwap && /\b(?:or\s+(?:just\s+)?drop|happy\s+to\s+drop|(?:else|otherwise)\s+drop|drop\s+if\s+no|if\s+no\s+swap)/i.test(text);
+
+  offers.forEach(o => {
+    const f = fbpFlights(o.text), d = fbpDates(o.text, todayISO);
+    const t = {
+      type: isSwap ? 'Swap' : 'Drop',
+      flight: f.length ? f[0].flight : '',
+      date: d.length ? d[0].iso : '',
+      duration: fbpDuration(o.text),
+      pax: fbpPax(o.text),
+      wants: isSwap ? (rightInfo.wants || '') : '',
+      wantsDates: isSwap ? (rightInfo.wantsDates || []) : [],
+      wantsAfter: isSwap ? (rightInfo.wantsAfter || '') : '',
+      wantsBefore: isSwap ? (rightInfo.wantsBefore || '') : '',
+      alsoDrop: alsoDrop,
+      monthOnly: !!(isSwap && rightInfo.monthOnly),
+      notes: (isSwap && rightInfo.wantsDurationNote && fbpDuration(o.text)) ? 'Wants ' + rightInfo.wantsDurationNote : '',
+      warnings: []
+    };
+    if (!t.flight) t.warnings.push('Couldn\'t see which flight you\'re offering — please choose it.');
+    if (!t.date) t.warnings.push('Couldn\'t find the date of your trip — please pick it.');
+    else if (t.date < todayISO) t.warnings.push('That trip date (' + t.date + ') is in the past.');
+    if (!t.duration) t.warnings.push('Couldn\'t find the number of days for your trip — please enter it (e.g. 4 for QF2, 5 or 6 for QF10).' + (rightInfo.wantsDurationNote ? ' (I did see "' + rightInfo.wantsDurationNote + '" later in the post — check whether that\'s your trip\'s length.)' : ''));
+    if (new Set(f.map(x => x.flight)).size > 1 && offers.length === 1) t.warnings.push('Your post mentions more than one flight on the offer side — I used ' + t.flight + '. Check it\'s the right one.');
+    if (d.length > 1 && offers.length === 1) t.warnings.push('More than one date on the offer side — I used ' + t.date + '. Post the others as separate trips if needed.');
+    if (['SBY', 'EPs', 'Training'].includes(t.flight) && t.wants && t.wants !== t.flight) { t.warnings.push(t.flight + ' can only be swapped for another ' + t.flight + ' — I changed the wanted flight to ' + t.flight + '.'); t.wants = t.flight; }
+    if (isSwap && !t.wants) t.warnings.push('Couldn\'t see which flight you want in return — please choose it.');
+    if (t.type === 'Swap' && rightInfo.monthOnly) t.warnings.push('"In <month>" is saved as a range, so any date in that month counts as a match.');
+    if (!isSwap && !/\bdrop|giving|grabs|offload|rid\s+of|releasing|need(?:s)?\s+(?:it\s+)?gone/i.test(text)) t.warnings.push('Your post doesn\'t say drop or swap — I assumed Drop.');
+    res.trips.push(t);
+  });
+  res.mode = 'trips';
+  return res;
+}
+
+// ── PASTE-A-POST IMPORT (UI) ──────────────────────────────────────────────
+function fbDescribeTrip(t) {
+  const bits = [t.type, t.flight || 'flight?', t.date ? fmtDate(t.date) : 'date?', t.duration ? t.duration + ' day' : 'days?'];
+  if (t.pax) bits.push(t.pax);
+  let s = bits.join(' · ');
+  if (t.type === 'Swap') {
+    let w = 'wants ' + (t.wants || '?');
+    if (t.wantsDates.length) w += ' on ' + t.wantsDates.map(d => fmtDate(d)).join(' / ');
+    if (t.monthOnly) w += ' any date in ' + new Date(fbpShift(t.wantsAfter, 1) + 'T12:00:00Z').toLocaleDateString('en-GB', { month: 'long', timeZone: 'UTC' });
+    else {
+      if (t.wantsAfter) w += ' after ' + fmtDate(t.wantsAfter);
+      if (t.wantsBefore) w += ' before ' + fmtDate(t.wantsBefore);
+    }
+    s += ' → ' + w;
+    if (t.alsoDrop) s += ' (or drop)';
+  }
+  return s;
+}
+
+function fbPasteClear() {
+  const ta = document.getElementById('fb-paste-text'), out = document.getElementById('fb-paste-result');
+  if (ta) ta.value = '';
+  if (out) { out.style.display = 'none'; out.innerHTML = ''; }
+}
+
+function fbRenderResult(lines, warnings, ok) {
+  const out = document.getElementById('fb-paste-result');
+  const col = ok ? { bg: '#F0FDF4', bd: '#BBF7D0', tx: '#065F46' } : { bg: '#FFFBEB', bd: '#FDE68A', tx: '#92400E' };
+  let h = '<div style="background:' + col.bg + ';border:1px solid ' + col.bd + ';border-radius:8px;padding:10px 12px;font-size:13px;color:var(--text-mid);line-height:1.5;">';
+  h += '<div style="font-weight:600;color:' + col.tx + ';margin-bottom:4px;">' + escapeHtml(lines.title) + '</div>';
+  (lines.items || []).forEach(i => { h += '<div>• ' + escapeHtml(i) + '</div>'; });
+  if (warnings && warnings.length) {
+    h += '<div style="margin-top:6px;color:#92400E;font-weight:500;">Please check:</div>';
+    warnings.forEach(w => { h += '<div style="color:#92400E;">⚠️ ' + escapeHtml(w) + '</div>'; });
+  }
+  h += '</div>';
+  out.innerHTML = h;
+  out.style.display = 'block';
+}
+
+function fbPasteImport() {
+  const text = (document.getElementById('fb-paste-text').value || '').trim();
+  if (!text) { showToast('Paste your Facebook post first'); return; }
+  if (editingTrip) { showToast('Finish or cancel your edit first'); return; }
+  const r = parseFbPost(text, ukISO(new Date()));
+
+  if (r.mode === 'none') {
+    fbRenderResult({ title: 'Couldn\'t find a trip in that post', items: ['Make sure it mentions a flight (QF2, QF10, SBY, EPs…) and a date, e.g. "Swap my QF2 24/12 for a QF10 in Jan". Or just fill in the form below.'] }, [], false);
+    return;
+  }
+
+  if (r.mode === 'pickup') {
+    const p = r.pickup;
+    const desc = 'Pick up · ' + (p.flight === 'Any' ? 'QF2 or QF10' : (p.flight || 'flight?')) +
+      (p.duration ? ' · ' + p.duration : '') + (p.dates.length ? ' · ' + p.dates.map(d => fmtDate(d)).join(', ') : ' · flexible dates');
+    fillPastedPickup(p, r.warnings);
+    fbRenderResult({ title: '✓ Looks like you want to pick up a trip — opened the Pick Up tab', items: [desc] }, r.warnings, true);
+    return;
+  }
+
+  // trips (drop / swap)
+  window._scanQueue = [];
+  window._scanQueuePos = 0;
+  resetForm();
+  const all = [];
+  r.trips.forEach((t, i) => t.warnings.forEach(w => all.push((r.trips.length > 1 ? 'Trip ' + (i + 1) + ': ' : '') + w)));
+  if (r.trips.length > 1) {
+    window._scanQueue = r.trips.map(t => Object.assign({ paste: true }, t));
+    window._scanQueuePos = 0;
+    loadNextScanTrip();
+  } else {
+    fillPastedTrip(r.trips[0]);
+  }
+  fbRenderResult({
+    title: r.trips.length > 1 ? '✓ Found ' + r.trips.length + ' trips — they\'ll load one at a time below' : '✓ Here\'s what I understood — now check the form below',
+    items: r.trips.map(fbDescribeTrip)
+  }, all, true);
+  document.getElementById('fb-paste-result').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function fillPastedTrip(t) {
+  const nm = document.getElementById('f-name');
+  if (!nm.value.trim()) nm.value = localStorage.getItem(MINE_NAME_KEY) || '';
+  const sameTypeOnly = ['SBY', 'EPs', 'Training'].includes(t.flight);
+  const isSwap = t.type === 'Swap' || sameTypeOnly;
+  const btns = document.querySelectorAll('.toggle-btn');
+  setType(isSwap ? 'Swap' : 'Drop', btns[isSwap ? 1 : 0]);
+
+  document.getElementById('f-flight').value = t.flight || '';
+  if (t.flight) handleFlightChange(t.flight);
+  document.getElementById('f-date').value = t.date || '';
+  document.getElementById('f-duration').value = t.duration ? String(t.duration) : '';
+  document.getElementById('f-pax').value = t.pax || '';
+
+  if (isSwap) {
+    if (!sameTypeOnly) {
+      document.getElementById('f-wants').value = t.wants || '';
+      handleWantsChange(t.wants || '');
+    }
+    wdSelectedDates = new Set(t.wantsDates || []);
+    wdInit();
+    if (wdSelectedDates.size) {
+      const first = [...wdSelectedDates].sort()[0];
+      wdYear = +first.slice(0, 4); wdMonth = +first.slice(5, 7) - 1;
+      wdRender();
+    }
+    document.getElementById('f-wants-date').value = [...wdSelectedDates].sort().join(',');
+    document.getElementById('f-wants-after').value = t.wantsAfter || '';
+    document.getElementById('f-wants-before').value = t.wantsBefore || '';
+    document.getElementById('f-also-drop').checked = !!t.alsoDrop && !sameTypeOnly;
+  }
+  if (t.notes) document.getElementById('f-notes').value = t.notes;
+  document.getElementById('f-name').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function fillPastedPickup(p, warnings) {
+  if (editingPickup) cancelEditPickup();
+  const nm = document.getElementById('p-name');
+  if (!nm.value.trim()) nm.value = localStorage.getItem(MINE_NAME_KEY) || '';
+  document.getElementById('p-flight').value = p.flight || '';
+  document.getElementById('p-duration').value = p.duration || '';
+  pdSelectedDates = new Set(p.dates);
+  pdInit();
+  if (p.dates.length) {
+    const first = [...pdSelectedDates].sort()[0];
+    pdYear = +first.slice(0, 4); pdMonth = +first.slice(5, 7) - 1;
+    pdRender();
+  }
+  document.getElementById('p-dates').value = [...pdSelectedDates].sort().join(',');
+  showPage('pickup', document.querySelectorAll('.nav-tab')[2]);
+
+  // Note at the top of the Pick Up tab so they know to check before posting
+  let note = document.getElementById('fb-pickup-note');
+  if (!note) {
+    note = document.createElement('div');
+    note.id = 'fb-pickup-note';
+    note.style.cssText = 'background:#F0FDF4;border:1px solid #BBF7D0;border-radius:8px;padding:10px 12px;font-size:13px;color:#065F46;margin-bottom:12px;line-height:1.5;';
+    const pg = document.getElementById('page-pickup');
+    pg.insertBefore(note, pg.firstChild);
+  }
+  note.innerHTML = '<div style="font-weight:600;">✓ Filled in from your pasted post — check it, then tap “Post pickup request”.</div>' +
+    (warnings || []).map(w => '<div style="color:#92400E;">⚠️ ' + escapeHtml(w) + '</div>').join('');
+  window.scrollTo(0, 0);
 }
 
 
