@@ -2637,7 +2637,7 @@ function fbpDates(text, todayISO) {
   const reISO = /\b(20\d\d)-(\d{2})-(\d{2})\b/g;
   while ((m = reISO.exec(text))) {
     const y = +m[1], mo = +m[2] - 1, d = +m[3];
-    if (fbpValid(y, mo, d) && take(m.index, m.index + m[0].length)) out.push({ iso: fbpIso(y, mo, d), pos: m.index });
+    if (fbpValid(y, mo, d) && take(m.index, m.index + m[0].length)) out.push({ iso: fbpIso(y, mo, d), pos: m.index, kind: 'single' });
   }
 
   // 24th Dec · 24 December · 24/25 Dec · 24, 25 & 26 Dec · 24-26 Dec · 24th of December 2026
@@ -2648,9 +2648,12 @@ function fbpDates(text, todayISO) {
     const nums = (m[1].match(/\d{1,2}/g) || []).map(Number);
     const isRange = nums.length === 2 && /[-–]|\bto\b/i.test(m[1].replace(/\d{1,2}(?:st|nd|rd|th)?/g, '|')) && nums[1] > nums[0] && nums[1] - nums[0] <= 14;
     const days = isRange ? Array.from({ length: nums[1] - nums[0] + 1 }, (_, i) => nums[0] + i) : nums;
+    // range = "24-26 Dec" · list = "22, 23, 24 Jan" · alt = "24th or 25th Dec" (alternatives, not a block)
+    const sepText = m[1].replace(/\d{1,2}(?:st|nd|rd|th)?/g, '|');
+    const kind = nums.length < 2 ? 'single' : (isRange ? 'range' : (/\bor\b|\//i.test(sepText) ? 'alt' : 'list'));
     days.forEach(d => {
       const y = m[3] ? +m[3] : fbpYear(mo, d, todayISO);
-      if (d >= 1 && d <= 31 && fbpValid(y, mo, d)) out.push({ iso: fbpIso(y, mo, d), pos: m.index });
+      if (d >= 1 && d <= 31 && fbpValid(y, mo, d)) out.push({ iso: fbpIso(y, mo, d), pos: m.index, kind: kind });
     });
   }
 
@@ -2660,7 +2663,7 @@ function fbpDates(text, todayISO) {
     if (m[1].toLowerCase() === 'may' && m[1] !== 'May') continue;
     const mo = FBP_MONTHS[m[1].toLowerCase().slice(0, 3)], d = +m[2];
     const y = m[3] ? +m[3] : fbpYear(mo, d, todayISO);
-    if (d >= 1 && d <= 31 && fbpValid(y, mo, d) && take(m.index, m.index + m[0].length)) out.push({ iso: fbpIso(y, mo, d), pos: m.index });
+    if (d >= 1 && d <= 31 && fbpValid(y, mo, d) && take(m.index, m.index + m[0].length)) out.push({ iso: fbpIso(y, mo, d), pos: m.index, kind: 'single' });
   }
 
   // 24/12 · 5/1/27  (UK order: day first)
@@ -2671,7 +2674,7 @@ function fbpDates(text, todayISO) {
     let y = m[4] ? +m[4] : fbpYear(mo, d, todayISO);
     if (y < 100) y += 2000;
     const start = m.index + m[1].length;
-    if (fbpValid(y, mo, d) && take(start, m.index + m[0].length)) out.push({ iso: fbpIso(y, mo, d), pos: start });
+    if (fbpValid(y, mo, d) && take(start, m.index + m[0].length)) out.push({ iso: fbpIso(y, mo, d), pos: start, kind: 'single' });
   }
 
   return out.sort((a, b) => a.pos - b.pos);
@@ -2716,6 +2719,10 @@ const FBP_ANYONE_DROP = /\b(?:does\s+)?anyone\s+(?:(?:have|got|has|is|are)\s+)?(
 const FBP_PICKUP = /\blooking\s+to\s+pick\s*up\b|\b(?:want|wanting|hoping|need|needing)\s+to\s+pick\s*up\b|\bwtb\b|\bpick\s*up\b|\blooking\s+for\b/i;
 const FBP_HAVE = /\bi\s+have\b|\bi'?ve\s+got\b|\bhave\s*:|\bmy\s+(?:qf|sby|trip|sil|prl|eps?\b)/i;
 const FBP_SELF_OFFER = /\b(?:drop(?:ping)?|swap(?:ping)?|swop(?:ping)?|giving\s+(?:away|up)|up\s+for\s+grabs|offload(?:ing)?|rid\s+of|releasing)\b/i;
+
+// "move my standby up a day or two" — a request to shift an existing trip, not to drop it
+const FBP_MOVE_TEST = /\b(?:up|forward|back|earlier|later)\s+(?:by\s+)?(?:a|1|2|one|two)\s+days?\b|\ba\s+day\s+or\s+two\b|\b(?:move|shift|push|bring)\b[^\n]{0,60}\b(?:up|forward|earlier|later)\b/i;
+const FBP_MOVE_STRIP = /\b(?:up|forward|back|earlier|later)\s+(?:by\s+)?(?:a|1|2|one|two)\s+days?(?:\s+or\s+(?:two|so|more))?\b|\ba\s+day\s+or\s+two\b/gi;
 
 function fbpParseWants(right, todayISO, out) {
   const flights = fbpFlights(right).map(h => h.flight);
@@ -2821,35 +2828,68 @@ function parseFbPost(raw, todayISO) {
   const isSwap = rightHasWants || swapWord;
   const alsoDrop = isSwap && /\b(?:or\s+(?:just\s+)?drop|happy\s+to\s+drop|(?:else|otherwise)\s+drop|drop\s+if\s+no|if\s+no\s+swap)/i.test(text);
 
+  const MAX_TRIPS = 8;
   offers.forEach(o => {
-    const f = fbpFlights(o.text), d = fbpDates(o.text, todayISO);
-    const t = {
-      type: isSwap ? 'Swap' : 'Drop',
-      flight: f.length ? f[0].flight : '',
-      date: d.length ? d[0].iso : '',
-      duration: fbpDuration(o.text),
-      pax: fbpPax(o.text),
-      wants: isSwap ? (rightInfo.wants || '') : '',
-      wantsDates: isSwap ? (rightInfo.wantsDates || []) : [],
-      wantsAfter: isSwap ? (rightInfo.wantsAfter || '') : '',
-      wantsBefore: isSwap ? (rightInfo.wantsBefore || '') : '',
-      alsoDrop: alsoDrop,
-      monthOnly: !!(isSwap && rightInfo.monthOnly),
-      notes: (isSwap && rightInfo.wantsDurationNote && fbpDuration(o.text)) ? 'Wants ' + rightInfo.wantsDurationNote : '',
-      warnings: []
-    };
-    if (!t.flight) t.warnings.push('Couldn\'t see which flight you\'re offering — please choose it.');
-    if (!t.date) t.warnings.push('Couldn\'t find the date of your trip — please pick it.');
-    else if (t.date < todayISO) t.warnings.push('That trip date (' + t.date + ') is in the past.');
-    if (!t.duration) t.warnings.push('Couldn\'t find the number of days for your trip — please enter it (e.g. 4 for QF2, 5 or 6 for QF10).' + (rightInfo.wantsDurationNote ? ' (I did see "' + rightInfo.wantsDurationNote + '" later in the post — check whether that\'s your trip\'s length.)' : ''));
-    if (new Set(f.map(x => x.flight)).size > 1 && offers.length === 1) t.warnings.push('Your post mentions more than one flight on the offer side — I used ' + t.flight + '. Check it\'s the right one.');
-    if (d.length > 1 && offers.length === 1) t.warnings.push('More than one date on the offer side — I used ' + t.date + '. Post the others as separate trips if needed.');
-    if (['SBY', 'EPs', 'Training'].includes(t.flight) && t.wants && t.wants !== t.flight) { t.warnings.push(t.flight + ' can only be swapped for another ' + t.flight + ' — I changed the wanted flight to ' + t.flight + '.'); t.wants = t.flight; }
-    if (isSwap && !t.wants) t.warnings.push('Couldn\'t see which flight you want in return — please choose it.');
-    if (t.type === 'Swap' && rightInfo.monthOnly) t.warnings.push('"In <month>" is saved as a range, so any date in that month counts as a match.');
-    if (!isSwap && !/\bdrop|giving|grabs|offload|rid\s+of|releasing|need(?:s)?\s+(?:it\s+)?gone/i.test(text)) t.warnings.push('Your post doesn\'t say drop or swap — I assumed Drop.');
-    res.trips.push(t);
+    const f = fbpFlights(o.text);
+    if (!f.length) return;
+    const d = fbpDates(o.text, todayISO);
+    const flight = f[0].flight;
+    const sameTypeOnly = ['SBY', 'EPs', 'Training'].includes(flight);
+    const isMove = FBP_MOVE_TEST.test(o.text) && !rightHasWants;
+
+    // Group dates into trips. Several separate dates ("28/12 or 31/1") = several trips.
+    // A run of consecutive days in one go ("SBY 22, 23, 24 Jan" / "5-9 Jan") = one trip lasting that many days.
+    const groups = [], seenIso = new Set();
+    for (let i = 0; i < d.length; i++) {
+      if (seenIso.has(d[i].iso)) continue;
+      const g = [d[i]];
+      seenIso.add(d[i].iso);
+      let j = i + 1;
+      while (j < d.length && d[i].kind !== 'alt' && d[j].pos === d[i].pos && d[j].iso === fbpShift(g[g.length - 1].iso, 1)) { g.push(d[j]); seenIso.add(d[j].iso); j++; }
+      if (g.length > 1 && !(sameTypeOnly || d[i].kind === 'range')) g.forEach(x => groups.push([x]));
+      else groups.push(g);
+      i = j - 1;
+    }
+    if (!groups.length) groups.push([]);
+    const noteText = isMove ? o.text.trim().replace(/^(?:and|also|plus|&|[-•*])\s+/i, '').replace(/\s+/g, ' ').slice(0, 140) : '';
+
+    groups.slice(0, MAX_TRIPS).forEach(g => {
+      const explicitDur = fbpDuration(o.text.replace(FBP_MOVE_STRIP, ' '));
+      let duration = explicitDur, inferred = '';
+      if (!duration && g.length > 1) { duration = g.length; inferred = 'block'; }
+      else if (!duration && flight === 'QF2') { duration = 4; inferred = 'qf2'; }
+
+      const t = {
+        type: (isSwap || isMove) ? 'Swap' : 'Drop',
+        flight: flight,
+        date: g.length ? g[0].iso : '',
+        duration: duration,
+        pax: fbpPax(o.text),
+        wants: isMove ? flight : (isSwap ? (rightInfo.wants || '') : ''),
+        wantsDates: (isSwap && !isMove) ? (rightInfo.wantsDates || []) : [],
+        wantsAfter: (isSwap && !isMove) ? (rightInfo.wantsAfter || '') : '',
+        wantsBefore: (isSwap && !isMove) ? (rightInfo.wantsBefore || '') : '',
+        alsoDrop: isMove ? false : alsoDrop,
+        monthOnly: !!(isSwap && !isMove && rightInfo.monthOnly),
+        notes: isMove ? noteText : ((isSwap && rightInfo.wantsDurationNote && explicitDur) ? 'Wants ' + rightInfo.wantsDurationNote : ''),
+        warnings: []
+      };
+      if (!t.date) t.warnings.push('Couldn\'t find the date of your ' + flight + ' trip — please pick it.');
+      else if (t.date < todayISO) t.warnings.push('That trip date (' + t.date + ') is in the past.');
+      if (inferred === 'block') t.warnings.push('I counted ' + duration + ' days from the dates you listed (' + g.map(x => x.iso.slice(8) + '/' + x.iso.slice(5, 7)).join(', ') + ') — check that\'s the right length.');
+      else if (inferred === 'qf2') t.warnings.push('Your post didn\'t give the number of days, so I filled in 4 because QF2 is normally 4 — change it if yours differs.');
+      else if (!t.duration) t.warnings.push('Couldn\'t find the number of days for your trip — please enter it (e.g. 4 for QF2, 5 or 6 for QF10).' + (rightInfo.wantsDurationNote ? ' (I did see "' + rightInfo.wantsDurationNote + '" later in the post — check whether that\'s your trip\'s length.)' : ''));
+      if (isMove) t.warnings.push('I can\'t turn "a day or two" into exact dates, so I\'ve put your wording in Notes. If you know which dates you\'d accept, tick them in the "Preferred date(s)" calendar.');
+      if (new Set(f.map(x => x.flight)).size > 1 && offers.length === 1) t.warnings.push('Your post mentions more than one flight on the offer side — I used ' + t.flight + '. Check it\'s the right one.');
+      if (sameTypeOnly && t.wants && t.wants !== t.flight) { t.warnings.push(t.flight + ' can only be swapped for another ' + t.flight + ' — I changed the wanted flight to ' + t.flight + '.'); t.wants = t.flight; }
+      if (isSwap && !isMove && !t.wants) t.warnings.push('Couldn\'t see which flight you want in return — please choose it.');
+      if (t.monthOnly) t.warnings.push('"In <month>" is saved as a range, so any date in that month counts as a match.');
+      if (!isSwap && !isMove && !/\bdrop|giving|grabs|offload|rid\s+of|releasing|need(?:s)?\s+(?:it\s+)?gone/i.test(text)) t.warnings.push('Your post doesn\'t say drop or swap — I assumed Drop.');
+      res.trips.push(t);
+    });
+    if (groups.length > MAX_TRIPS) res.warnings.push('Your post has more than ' + MAX_TRIPS + ' dates — I only loaded the first ' + MAX_TRIPS + '. Paste the rest again afterwards.');
   });
+  if (!res.trips.length) return res;
   res.mode = 'trips';
   return res;
 }
