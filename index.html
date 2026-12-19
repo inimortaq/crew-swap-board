@@ -2696,6 +2696,18 @@ function fbpDates(text, todayISO) {
     if (d >= 1 && d <= 31 && fbpValid(y, mo, d) && take(m.index, m.index + m[0].length)) out.push({ iso: fbpIso(y, mo, d), pos: m.index, kind: 'single' });
   }
 
+  // 17/18/19/20/2 = the 17th, 18th, 19th and 20th of month 2 (last number is the month)
+  const reSL = /(^|[^\d\/])(\d{1,2}(?:\/\d{1,2}){2,})(?![\d\/])/g;
+  while ((m = reSL.exec(text))) {
+    const nums = m[2].split('/').map(Number), k = nums.length;
+    if (!(k >= 4 || (k === 3 && nums[1] > 12))) continue;   // 3 numbers with a valid month in the middle are d/m/y, handled below
+    const mo = nums[k - 1] - 1, days = nums.slice(0, k - 1);
+    if (mo < 0 || mo > 11 || days.some(d => d < 1 || d > 31)) continue;
+    const start = m.index + m[1].length;
+    if (!take(start, start + m[2].length)) continue;
+    days.forEach(d => { const y = fbpYear(mo, d, todayISO); if (fbpValid(y, mo, d)) out.push({ iso: fbpIso(y, mo, d), pos: start, kind: 'alt', shorthand: true }); });
+  }
+
   // 24/12 · 5/1/27  (UK order: day first)
   const reN = /(^|[^\d\/])(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?(?![\d\/])/g;
   while ((m = reN.exec(text))) {
@@ -2713,7 +2725,7 @@ function fbpDates(text, todayISO) {
 // Find flights mentioned, in order. SIL/PRL/Singapore/Perth are the roster codes for QF2/QF10.
 function fbpFlights(text) {
   const defs = [
-    ['QF2', /\bqf\s?0?2(?!\d)|\b(?:sil|singapore)\b/gi],
+    ['QF2', /\bqf\s?0?2(?!\d)|\b(?:sil|sin|singapore)\b/gi],
     ['QF10', /\bqf\s?10\b|\b(?:prl|perth)\b/gi],
     ['SBY', /\bsby\b|\bstand\s?-?by\b/gi],
     ['EPs', /\beps?\b|\bemergency\s+procedures?\b/gi],
@@ -2721,6 +2733,16 @@ function fbpFlights(text) {
   ];
   const hits = [];
   defs.forEach(([name, re]) => { let m; while ((m = re.exec(text))) hits.push({ flight: name, pos: m.index }); });
+  // "Per"/"PER" = Perth, in any case — but only when it looks like a trip (followed by a date, or after "my / for a / swap / drop"),
+  // and not "per day", "per diem" etc.
+  {
+    const notUnit = '(?!\\s+(?:day|days|diem|cent|hour|week|night|person|trip|pax)\\b)';
+    const r1 = new RegExp('\\b(?:my|for(?:\\s+an?)?|swap(?:ping)?|drop(?:ping)?|have)\\s+(per)\\b' + notUnit, 'gi');
+    const r2 = new RegExp('\\b(per)\\b(?=\\s*\\d{1,2}\\b(?!\\s*-?\\s*days?\\b))', 'gi');
+    let pm;
+    while ((pm = r1.exec(text))) hits.push({ flight: 'QF10', pos: pm.index + pm[0].toLowerCase().lastIndexOf('per') });
+    while ((pm = r2.exec(text))) hits.push({ flight: 'QF10', pos: pm.index });
+  }
   hits.sort((a, b) => a.pos - b.pos);
   return hits.filter((h, i) => i === 0 || h.flight !== hits[i - 1].flight);
 }
@@ -2737,7 +2759,7 @@ function fbpPax(text) {
 }
 
 // Words that split "what I have" from "what I want"
-const FBP_FLIGHT_START = '(?:qf|sby|stand|eps?\\b|sil\\b|prl\\b|training|singapore|perth)';
+const FBP_FLIGHT_START = '(?:qf|sby|stand|eps?\\b|sil\\b|sin\\b|prl\\b|training|singapore|perth)';
 const FBP_DELIM = new RegExp(
   '⇄|' +
   '\\b(?:swap|swop)(?:ping|ped)?\\s+(?:for|with|to|into|onto)\\b|' +
@@ -2747,7 +2769,7 @@ const FBP_DELIM = new RegExp(
 
 const FBP_ANYONE_DROP = /\b(?:does\s+)?anyone\s+(?:(?:have|got|has|is|are)\s+)?(?:a\s+|any\s+)?(?:dropping|drop(?:s|ped)?|giving|offloading|willing\s+to\s+(?:drop|swap)|want(?:ing)?\s+to\s+(?:drop|swap|give))\b|\bany\s+drops?\b/i;
 const FBP_PICKUP = /\blooking\s+to\s+pick\s*up\b|\b(?:want|wanting|hoping|need|needing)\s+to\s+pick\s*up\b|\bwtb\b|\bpick\s*up\b|\blooking\s+for\b/i;
-const FBP_HAVE = /\bi\s+have\b|\bi'?ve\s+got\b|\bhave\s*:|\bmy\s+(?:qf|sby|trip|sil|prl|eps?\b)/i;
+const FBP_HAVE = /\bi\s+have\b|\bi'?ve\s+got\b|\bhave\s*:|\bmy\s+(?:qf|sby|trip|sil|sin|prl|eps?\b)/i;
 const FBP_SELF_OFFER = /\b(?:drop(?:ping)?|swap(?:ping)?|swop(?:ping)?|giving\s+(?:away|up)|up\s+for\s+grabs|offload(?:ing)?|rid\s+of|releasing)\b/i;
 
 // "move my standby up a day or two" — a request to shift an existing trip, not to drop it
@@ -2762,6 +2784,7 @@ function fbpParseWants(right, todayISO, out) {
   else if (/\bany\s*(?:qf|trip|flight)?\b|\beither\b|\banything\b|\bwhatever\b/i.test(right)) out.wants = 'QF2 or QF10';
 
   let dates = fbpDates(right, todayISO);
+  out.shorthandDates = dates.filter(d => d.shorthand).map(d => d.iso);
   const excluded = new Set();
   const kw = /\b(after|before)\s+/gi;
   let m;
@@ -2800,7 +2823,11 @@ function parseFbPost(raw, todayISO) {
 
   // "anyone want to swap?" is a question to the group, not a "what I want" marker — blank it (same length) before splitting
   const masked = text.replace(FBP_ANYONE_DROP, m => ' '.repeat(m.length));
-  const dm = FBP_DELIM.exec(masked);
+  let dm = FBP_DELIM.exec(masked);
+  { // "for Per 20/1" — Perth abbreviation in any case, but not "for per day" etc.
+    const dmPer = /\bfor\s+(?:an?\s+|any\s+|either\s+|the\s+)?per\b(?!\s+(?:day|days|diem|cent|hour|week|night|person|trip|pax)\b)/i.exec(masked);
+    if (dmPer && (!dm || dmPer.index < dm.index)) dm = dmPer;
+  }
   const left = dm ? text.slice(0, dm.index) : text;
   const right = dm ? text.slice(dm.index) : '';
   const leftHasOffer = fbpFlights(left).length > 0 || fbpDates(left, todayISO).length > 0;
@@ -2913,6 +2940,10 @@ function parseFbPost(raw, todayISO) {
       else if (inferred === 'qf10') t.warnings.push('Your post didn\'t give the number of days, so I filled in 6 for QF10 — change it to 5 if yours is a 5 day.');
       else if (inferred === 'sby') t.warnings.push('Your post didn\'t give the number of days, so I filled in 3 for standby — change it if yours differs.');
       else if (!t.duration) t.warnings.push('Couldn\'t find the number of days for your trip — please enter it (e.g. 4 for QF2, 5 or 6 for QF10).' + (rightInfo.wantsDurationNote ? ' (I did see "' + rightInfo.wantsDurationNote + '" later in the post — check whether that\'s your trip\'s length.)' : ''));
+      { // dates written as slash-shorthand are a best guess — say so
+        const sh = [...d.filter(x => x.shorthand).map(x => x.iso), ...((isSwap && !isMove && rightInfo.shorthandDates) || [])];
+        if (sh.length) t.warnings.push('Some dates were written in shorthand, so I had to guess — I read them as ' + [...new Set(sh)].map(x => x.slice(8) + '/' + x.slice(5, 7)).join(', ') + '. If that\'s not what they meant, change the dates in the calendar below.');
+      }
       if (isMove) t.warnings.push('I can\'t turn "a day or two" into exact dates, so I\'ve put your wording in Notes. If you know which dates you\'d accept, tick them in the "Preferred date(s)" calendar.');
       if (new Set(f.map(x => x.flight)).size > 1 && offers.length === 1) t.warnings.push('Your post mentions more than one flight on the offer side — I used ' + t.flight + '. Check it\'s the right one.');
       if (sameTypeOnly && t.wants && t.wants !== t.flight) { t.warnings.push(t.flight + ' can only be swapped for another ' + t.flight + ' — I changed the wanted flight to ' + t.flight + '.'); t.wants = t.flight; }
